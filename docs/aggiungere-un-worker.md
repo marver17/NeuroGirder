@@ -1,6 +1,6 @@
 # Aggiungere un worker BIDS Hive
 
-Un worker e' l'immagine di un tool (`hive-worker/`) registrata in *Admin → Plugins → BIDS Hive → Workers*.
+Un worker è l'immagine di un tool (`hive-worker/`) registrata in *Admin → Plugins → BIDS Hive → Workers*.
 Due modi, scelti per worker:
 
 | Modo (pagina admin) | Chi chiama | Quando | Serve al worker |
