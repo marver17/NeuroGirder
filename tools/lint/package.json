@@ -1,0 +1,16 @@
+{
+  "name": "neurogirder-lint",
+  "private": true,
+  "description": "ESLint per i web client dei plugin (solo sviluppo e revisione, non entra nelle immagini)",
+  "type": "module",
+  "scripts": {
+    "lint": "eslint --config eslint.config.js"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-vue": "^10.14.0",
+    "globals": "^17.15.1",
+    "vue-eslint-parser": "^10.5.1"
+  }
+}

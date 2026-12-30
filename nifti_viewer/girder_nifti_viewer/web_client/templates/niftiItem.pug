@@ -1,0 +1,89 @@
+//- NIfTI Viewer - Layout simile a DICOM viewer
+//- Left: Image viewer with controls
+//- Right: Metadata panel
+
+.g-nifti-container
+  .g-item-info-header
+    i.icon-doc-text
+    |  NIfTI Viewer
+    a.btn.btn-sm.btn-primary.pull-right(href=compareHref, title="Open this image in the layer viewer: overlays, labels and surfaces") Open in viewer
+.g-nifti-panes.clearfix
+  .g-nifti-left
+    //- Image display area
+    .g-nifti-image
+      //- Loading overlay
+      .g-nifti-loading(style="display:none")
+        .g-nifti-spinner
+          i.icon-spin.icon-spinner
+        p.g-nifti-loading-text Loading
+          strong.g-nifti-loading-filename
+        .g-nifti-progress
+          .g-nifti-progress-bar(style="width: 0%")
+        small.g-nifti-progress-text 0%
+
+    //- File info
+    .g-nifti-filename Loading...
+
+    //- Navigation controls (DICOM-style)
+    .g-nifti-controls
+      //- Slice slider
+      input.g-nifti-slider(type="range", min=0, max=100, step=1, value=0)
+      
+      //- Navigation buttons (right side)
+      .right
+        button.g-nifti-first.btn.btn-sm.btn-default(title="First Slice")
+          i.icon-angle-double-left
+        button.g-nifti-previous.btn.btn-sm.btn-default(title="Previous Slice")
+          i.icon-angle-left
+        button.g-nifti-play.btn.btn-sm.btn-default(title="Play")
+          i.icon-play
+        button.g-nifti-pause.btn.btn-sm.btn-default(title="Pause")
+          i.icon-pause
+        button.g-nifti-next.btn.btn-sm.btn-default(title="Next Slice")
+          i.icon-angle-right
+        button.g-nifti-last.btn.btn-sm.btn-default(title="Last Slice")
+          i.icon-angle-double-right
+
+      //- Zoom controls (left side)
+      .left
+        button.g-nifti-zoom-in.btn.btn-sm.btn-default(title="Zoom In")
+          i.icon-zoom-in
+        button.g-nifti-zoom-out.btn.btn-sm.btn-default(title="Zoom Out")
+          i.icon-zoom-out
+        button.g-nifti-reset-zoom.btn.btn-sm.btn-default(title="Reset Zoom")
+          i.icon-search
+        button.g-nifti-auto-levels.btn.btn-sm.btn-default(title="Auto Contrast")
+          i.icon-adjust
+        button.g-nifti-orient.btn.btn-sm.btn-default(title="Show or hide orientation labels (L: left, R: right, A: anterior, P: posterior, S: superior, I: inferior). The key L works in the viewer, not on this page.", aria-label="Show or hide orientation labels (L: left, R: right, A: anterior, P: posterior, S: superior, I: inferior)")
+          | Labels
+
+    //- Window/Level controls (collapsible)
+    .g-nifti-window-level-panel
+      .g-nifti-wl-header
+        i.icon-adjust
+        |  Contrast & Brightness
+        button.g-nifti-wl-toggle.btn.btn-xs.btn-link(title="Show/Hide")
+          i.icon-angle-down
+      .g-nifti-wl-controls(style="display:none")
+        .g-nifti-wl-row
+          label Window (Contrast):
+          input.g-nifti-window-slider(type="range", min=1, max=5000, step=1, value=400, disabled)
+          span.g-nifti-window-value 400
+        .g-nifti-wl-row
+          label Level (Brightness):
+          input.g-nifti-level-slider(type="range", min=-1000, max=3000, step=1, value=50, disabled)
+          span.g-nifti-level-value 50
+
+    //- Orientation selector
+    .g-nifti-orientation
+      .btn-group.btn-group-sm
+        button.g-nifti-orientation-btn.btn.btn-default.active(data-orientation="axial") Axial
+        button.g-nifti-orientation-btn.btn.btn-default(data-orientation="coronal") Coronal
+        button.g-nifti-orientation-btn.btn.btn-default(data-orientation="sagittal") Sagittal
+
+  .g-nifti-right
+    //- Metadata panel
+    .g-nifti-tags
+    
+    //- Extension widgets container (for plugin-registered widgets)
+    .g-nifti-extension-widgets

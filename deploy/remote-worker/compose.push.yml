@@ -1,0 +1,35 @@
+# (a) Worker push: stessa rete Docker di Girder, "Girder consegna" (mode: push nella pagina admin).
+# URL da registrare: http://hive-mriqc-push:8000 (nessuna porta pubblicata sull'host).
+#
+# GIRDER_NETWORK e WORKER_SECRET in deploy/remote-worker/.env (chmod 600, ignorato da git), non sulla riga di
+# comando, che finisce nella history della shell. Poi:
+#   docker compose -f deploy/remote-worker/compose.push.yml up -d --build
+# Log dei container ruotati: senza limite il json-file cresce senza fine (mongod in dev arrivava a ~10 GB)
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  hive-mriqc-push:
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    build:
+      context: ../..
+      dockerfile: hive-worker/mriqc.Dockerfile
+    image: ${WORKER_IMAGE:-hive-mriqc-worker:26.1.1}
+    environment:
+      - GIRDER_API_URL=${GIRDER_API_URL:-http://girder:8080/api/v1}
+      - WORKER_SECRET=${WORKER_SECRET:?secret generato dalla pagina admin}
+      - WORKER_TOOLS=${WORKER_TOOLS:-mriqc,mriqc-group}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    restart: on-failure:5
+    networks: [girder]
+
+networks:
+  girder:
+    external: true
+    name: ${GIRDER_NETWORK:?nome della rete Docker di Girder}

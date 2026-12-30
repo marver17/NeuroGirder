@@ -1,0 +1,12 @@
+# Include README and CHANGELOG
+include README.md
+include CHANGELOG.md
+include LICENSE
+
+# Include only built frontend files, exclude source
+prune girder_nifti_viewer/web_client
+# tutto dist/: chunk .mjs e FreeSurferColorLUT.LICENSE.txt (obbligo della licenza FreeSurfer)
+graft girder_nifti_viewer/web_client/dist
+
+# Include package.json for frontend metadata
+include girder_nifti_viewer/web_client/package.json

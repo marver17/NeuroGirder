@@ -1,0 +1,49 @@
+# Worker BIDS Hive per FreeSurfer recon-all (F1.g/F1.h): FreeSurfer 8.1.0 + hive_worker. Girder gli consegna i
+# job con POST {url}/jobs; il manifest e' hive_worker/manifests/freesurfer.yaml, da approvare nella pagina
+# admin (Workers, Test). La licenza FreeSurfer NON sta nell'immagine: si monta a runtime in FS_LICENSE.
+# Build dalla root del repo: docker build -f freesurfer-worker/Dockerfile.push .
+
+# Python indipendente dalla distribuzione della base (build conda-forge, glibc vecchia): niente yum/apt
+FROM condaforge/miniforge3:25.3.1-0 AS python
+
+FROM freesurfer/freesurfer:8.1.0
+COPY --from=python /opt/conda /opt/conda
+COPY hive-worker /opt/hive-worker
+# fuori dal PATH: gli script di FreeSurfer devono continuare a trovare i propri interpreti
+RUN /opt/conda/bin/pip install --no-cache-dir /opt/hive-worker
+# i comandi offerti dall'immagine: un manifest per comando in questa cartella (WORKER_MANIFEST_DIR); un comando
+# nuovo della suite e' un file in piu', copiato qui
+COPY hive-worker/hive_worker/manifests/freesurfer.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-easyreg.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-hypothalamus.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-nu-correct.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-recon-clinical.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-robust-register.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-samseg.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-sclimbic.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-synthseg.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-synthsr.yaml /opt/freesurfer-manifests/
+COPY freesurfer-worker/manifests/fs-synthstrip.yaml /opt/freesurfer-manifests/
+
+# mris_volmask 8.1.0: con --parallel (recon-all lo passa sempre) i due thread leggono la licenza insieme,
+# la dichiarano invalida e poi va in segfault (fix upstream ad53c019, non in 8.1.0). Il wrapper, prima nel
+# PATH, toglie --parallel: il ribbon dei due emisferi in serie costa pochi minuti.
+RUN mkdir -p /opt/fs-fix && printf '%s\n' '#!/bin/bash' 'args=()' \
+        'for a in "$@"; do [ "$a" = --parallel ] || args+=("$a"); done' \
+        'exec "$FREESURFER_HOME/bin/mris_volmask" "${args[@]}"' > /opt/fs-fix/mris_volmask \
+    && chmod 755 /opt/fs-fix/mris_volmask
+ENV PATH=/opt/fs-fix:$PATH
+# ripiego se `recon-all --version` non risponde; va cambiata insieme al FROM
+ENV WORKER_TOOL_VERSION=8.1.0
+
+# utente non root; /data/subjects: cartelle dei soggetti tenute fra una fase e l'altra (volume)
+RUN useradd --system --create-home --home-dir /home/worker worker \
+    && mkdir -p /data/subjects && chown worker /data/subjects
+USER worker
+WORKDIR /home/worker
+ENV HOME=/home/worker PYTHONUNBUFFERED=1 WORKER_PORT=8000 \
+    WORKER_MANIFEST_DIR=/opt/freesurfer-manifests \
+    FS_LICENSE=/license/license.txt DIADEMA_SUBJECTS_DIR=/data/subjects FREESURFER_KEEP_DAYS=2
+EXPOSE 8000
+ENTRYPOINT []
+CMD ["/opt/conda/bin/python", "-m", "hive_worker"]

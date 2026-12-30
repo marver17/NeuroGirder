@@ -1,0 +1,355 @@
+# ═══════════════════════════════════════════════════════════════════
+# DIADEMA – Docker Compose full stack (Girder + Nginx + workers)
+# ═══════════════════════════════════════════════════════════════════
+# Avvio: docker compose up -d
+# Prerequisiti:
+#   1. cp .env.example .env  (e personalizza i valori)
+# I worker di calcolo sono profili Compose (mriqc, validator), scelti con COMPOSE_PROFILES.
+# ═══════════════════════════════════════════════════════════════════
+
+# Log dei container ruotati: senza limite il json-file cresce senza fine (mongod in dev arrivava a ~10 GB)
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-celery-env: &celery-env
+  CELERY_BROKER_URL: "amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672//"
+  CELERY_RESULT_BACKEND: "mongodb://mongodb:27017/${MONGO_DB:-girder}"
+  CELERY_BROKER_HEARTBEAT: "0"
+  CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS: "true"
+  PYTHONUNBUFFERED: "1"
+
+x-girder-env: &girder-env
+  <<: *celery-env
+  GIRDER_MONGO_URI: "mongodb://mongodb:27017/${MONGO_DB:-girder}"
+  GIRDER_REDIS_URL: "redis://redis:6379"
+  GIRDER_NOTIFICATION_REDIS_URL: "redis://redis:6379"
+  BROKER_URL: "amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672//"
+  # I job (server → worker → Girder) viaggiano su HTTPS terminato da nginx.
+  # nginx inoltra a girder:8080 in rete interna. Il cert è self-signed: la CA
+  # interna è montata nei container e indicata da REQUESTS_CA_BUNDLE così che
+  # GirderClient/requests verifichino il certificato senza disabilitare la verifica.
+  GIRDER_API_URL: "https://nginx/api/v1"
+  # Bundle = CA di sistema + CA interna: Girder parla sia con nginx (CA interna) sia con
+  # un Keycloak/provider OAuth esterno con certificato pubblico.
+  REQUESTS_CA_BUNDLE: /etc/nginx/certs/bundle.crt
+
+x-worker-deps: &worker-deps
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+    mongodb:
+      condition: service_healthy
+    girder:
+      condition: service_healthy
+    init-certs:
+      condition: service_completed_successfully
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  # ── Infrastruttura ──────────────────────────────────────────────────────────
+
+  mongodb:
+    logging: *logging
+    image: mongo:7.0
+    # niente query lente nel log (#91): il filtro su girder.token e' il token di sessione in chiaro
+    command: ["--slowOpSampleRate", "0"]
+    container_name: diadema-full-mongodb
+    networks: [diadema-full-net]
+    volumes:
+      - mongodb_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-girder}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    logging: *logging
+    image: redis:7-alpine
+    container_name: diadema-full-redis
+    networks: [diadema-full-net]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  rabbitmq:
+    logging: *logging
+    image: rabbitmq:3-management-alpine
+    container_name: diadema-full-rabbitmq
+    networks: [diadema-full-net]
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${RABBITMQ_MGMT_PORT:-15672}:15672" # solo localhost
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  init-permissions:
+    image: alpine:3
+    container_name: diadema-full-init-permissions
+    networks: [diadema-full-net]
+    user: root
+    command:
+      - sh
+      - -c
+      - |
+        mkdir -p /data/assetstore /tmp/diadema_cache
+        chown -R 1000:1000 /data
+        echo "Permessi corretti su /data"
+    volumes:
+      - girder_assetstore:/data/assetstore
+    restart: "no"
+
+  # ── Generazione certificati TLS (CA interna self-signed) ────────────────────
+  # Genera una CA interna + certificato server nel volume `certs`, condiviso con
+  # nginx (terminazione TLS) e con i container client (girder + worker) che
+  # verificano il certificato via REQUESTS_CA_BUNDLE. Idempotente: se il cert
+  # esiste già non rigenera nulla, così la CA resta stabile tra i riavvii.
+  init-certs:
+    image: alpine:3
+    container_name: diadema-full-init-certs
+    networks: [diadema-full-net]
+    user: root
+    environment:
+      DIADEMA_PUBLIC_HOST: ${DIADEMA_PUBLIC_HOST:-localhost}
+      # SAN aggiuntivi separati da virgola: altri nomi con cui un worker o un client
+      # raggiunge nginx (il client TLS verifica anche l'hostname).
+      DIADEMA_EXTRA_SAN: ${DIADEMA_EXTRA_SAN:-}
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        # Rigenerato a ogni avvio: segue gli aggiornamenti delle CA di sistema dell'immagine.
+        if [ -f /certs/ca.crt ]; then
+          cat /etc/ssl/certs/ca-certificates.crt /certs/ca.crt > /certs/bundle.crt
+        fi
+        if [ -f /certs/server.crt ]; then
+          echo "Certificati già presenti in /certs, skip generazione"
+          exit 0
+        fi
+        apk add --no-cache openssl >/dev/null
+        cd /certs
+        echo "Genero CA interna DIADEMA..."
+        openssl req -x509 -newkey rsa:4096 -nodes -keyout ca.key -out ca.crt \
+          -days 3650 -subj "/O=DIADEMA/CN=DIADEMA Internal CA"
+        # $$ lascia la variabile alla shell del container (espansa da `environment`,
+        # con default localhost). Con $ singolo la sostituirebbe docker compose,
+        # producendo un SAN vuoto se la var non è nel .env.
+        SAN="DNS:nginx,DNS:localhost,DNS:$$DIADEMA_PUBLIC_HOST,IP:127.0.0.1"
+        if [ -n "$$DIADEMA_EXTRA_SAN" ]; then
+          for name in $$(echo "$$DIADEMA_EXTRA_SAN" | tr ',' ' '); do
+            SAN="$$SAN,DNS:$$name"
+          done
+        fi
+        echo "Genero certificato server (SAN: $$SAN)..."
+        openssl req -newkey rsa:4096 -nodes -keyout server.key -out server.csr \
+          -subj "/O=DIADEMA/CN=$$DIADEMA_PUBLIC_HOST"
+        cat > san.cnf <<EOF
+        subjectAltName=$$SAN
+        EOF
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+          -out server.crt -days 825 -extfile san.cnf
+        rm -f server.csr san.cnf
+        chmod 640 server.key ca.key
+        cat /etc/ssl/certs/ca-certificates.crt ca.crt > bundle.crt
+        echo "Certificati generati in /certs"
+    volumes:
+      - certs:/certs
+    restart: "no"
+
+  # ── Girder server ───────────────────────────────────────────────────────────
+
+  girder:
+    logging: *logging
+    build:
+      context: ../../
+      dockerfile: Dockerfile
+    image: diadema-girder:latest
+    container_name: diadema-full-girder
+    networks: [diadema-full-net]
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      init-permissions:
+        condition: service_completed_successfully
+      init-certs:
+        condition: service_completed_successfully
+    environment:
+      <<: *girder-env
+      GIRDER_ADMIN_LOGIN: ${GIRDER_ADMIN_LOGIN:-admin}
+      GIRDER_ADMIN_PASSWORD: ${GIRDER_ADMIN_PASSWORD:-}
+      GIRDER_ADMIN_EMAIL: ${GIRDER_ADMIN_EMAIL:-admin@example.com}
+      GIRDER_ADMIN_FIRST_NAME: ${GIRDER_ADMIN_FIRST_NAME:-Admin}
+      GIRDER_ADMIN_LAST_NAME: ${GIRDER_ADMIN_LAST_NAME:-User}
+      GIRDER_ADMIN_RESET_PASSWORD: ${GIRDER_ADMIN_RESET_PASSWORD:-false}
+      GIRDER_ASSETSTORE_PATH: ${GIRDER_ASSETSTORE_PATH:-/data/assetstore}
+      GIRDER_ASSETSTORE_NAME: ${GIRDER_ASSETSTORE_NAME:-Primary Assetstore}
+      GIRDER_BRAND_NAME: ${GIRDER_BRAND_NAME:-DIADEMA}
+      GIRDER_REGISTRATION_POLICY: ${GIRDER_REGISTRATION_POLICY:-closed}
+      GIRDER_EMAIL_VERIFICATION: ${GIRDER_EMAIL_VERIFICATION:-disabled}
+      GIRDER_ENABLE_PASSWORD_LOGIN: ${GIRDER_ENABLE_PASSWORD_LOGIN:-true}
+    volumes:
+      - ../../:/workspace
+      - girder_data:/home/girder/.local
+      - girder_assetstore:${GIRDER_ASSETSTORE_PATH:-/data/assetstore}
+      - certs:/etc/nginx/certs:ro   # ca.crt per REQUESTS_CA_BUNDLE
+    ports:
+      # HTTP in chiaro, senza TLS: solo dall'host (debug); da fuori si passa da nginx
+      - "127.0.0.1:8081:8080"
+    entrypoint: ["/sbin/tini", "--"]
+    command: ["bash", "/workspace/deploy/full/entrypoint-girder.sh", "serve"]
+    user: girder
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/api/v1/system/version"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  # ── Nginx reverse proxy ─────────────────────────────────────────────────────
+
+  nginx:
+    logging: *logging
+    image: nginx:1.27-alpine
+    container_name: diadema-full-nginx
+    networks: [diadema-full-net]
+    depends_on:
+      girder:
+        condition: service_healthy
+      init-certs:
+        condition: service_completed_successfully
+    ports:
+      - "${NGINX_PORT:-80}:80"            # redirect 80 → 443
+      - "${NGINX_HTTPS_PORT:-443}:443"    # entry point HTTPS
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - certs:/etc/nginx/certs:ro
+    restart: unless-stopped
+
+  # ── Celery worker – code 'celery' e 'local' (operazioni interne di Girder 5 ─
+  #    su DB/assetstore: per questo monta l'assetstore) ─────────────────────────
+
+  celery-worker:
+    logging: *logging
+    image: diadema-girder:latest
+    container_name: diadema-full-celery-worker
+    networks: [diadema-full-net]
+    <<: *worker-deps
+    environment:
+      <<: *girder-env
+    volumes:
+      - ../../:/workspace
+      - girder_data:/home/girder/.local
+      - girder_assetstore:${GIRDER_ASSETSTORE_PATH:-/data/assetstore}
+      - certs:/etc/nginx/certs:ro
+    entrypoint: ["/sbin/tini", "--"]
+    command: ["bash", "/workspace/deploy/full/entrypoint-girder.sh", "worker"]
+    user: girder
+    restart: unless-stopped
+
+  # ── DIADEMA MRIQC worker (push, MRIQC 26) ────────────────────────────────
+  # Girder consegna i job con POST http://diadema-pull-worker:8000/jobs. Una volta: registrare quell'URL
+  # (tool mriqc e mriqc-group) nella pagina admin BIDS Hive, sezione Workers, copiare il secret mostrato in
+  # DIADEMA_WORKER_SECRET (.env), `docker compose up -d diadema-pull-worker`, poi Test e Approve dei manifest.
+
+  diadema-pull-worker:
+    profiles: [mriqc]
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    build:
+      context: ../../
+      dockerfile: hive-worker/mriqc.Dockerfile
+    image: diadema-pull-worker:latest
+    container_name: diadema-full-pull-worker
+    networks: [diadema-full-net]
+    depends_on:
+      girder:
+        condition: service_healthy
+      nginx:
+        condition: service_started
+    environment:
+      PYTHONUNBUFFERED: "1"
+      GIRDER_API_URL: "https://nginx/api/v1"
+      REQUESTS_CA_BUNDLE: /etc/nginx/certs/ca.crt
+      WORKER_SECRET: ${DIADEMA_WORKER_SECRET:-}
+      WORKER_PORT: "8000"
+      # solo i tool che questa immagine sa eseguire
+      WORKER_TOOLS: "mriqc,mriqc-group"
+    volumes:
+      - certs:/etc/nginx/certs:ro
+    # senza secret il worker esce con 2: niente riavvii infiniti
+    restart: on-failure:5
+
+  # ── BIDS Hive – worker di validazione (bids-validator sullo staging di bids_import) ──
+  # Registrare http://bids-validator-worker:8000 (tool bids-validator) nella pagina admin BIDS Hive, Workers,
+  # copiare il secret in BIDS_VALIDATOR_WORKER_SECRET (.env), `docker compose up -d bids-validator-worker`,
+  # poi Test e Approve del manifest.
+
+  bids-validator-worker:
+    profiles: [validator]
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    build:
+      context: ../../
+      dockerfile: bids-validator-worker/Dockerfile
+    image: diadema-bids-validator-worker:latest
+    container_name: diadema-full-bids-validator-worker
+    networks: [diadema-full-net]
+    depends_on:
+      girder:
+        condition: service_healthy
+      nginx:
+        condition: service_started
+    environment:
+      GIRDER_API_URL: "https://nginx/api/v1"
+      REQUESTS_CA_BUNDLE: /etc/nginx/certs/ca.crt
+      WORKER_SECRET: ${BIDS_VALIDATOR_WORKER_SECRET:-}
+    volumes:
+      - certs:/etc/nginx/certs:ro
+    # senza secret il worker esce con 2: niente riavvii infiniti
+    restart: on-failure:5
+
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  diadema-full-net:
+    driver: bridge
+    name: diadema-full-network
+
+volumes:
+  mongodb_data:
+    name: diadema-full-mongodb
+  rabbitmq_data:
+    name: diadema-full-rabbitmq
+  girder_data:
+    name: diadema-full-girder-data
+  girder_assetstore:
+    name: diadema-full-girder-assetstore
+  certs:
+    name: diadema-full-certs

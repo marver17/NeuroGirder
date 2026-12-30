@@ -1,0 +1,9 @@
+.g-panel
+  .g-panel-head
+    //- pulsante: la scelta del pannello attivo si fa anche da tastiera
+    button.g-panel-title.btn.btn-link.btn-xs(type="button", aria-pressed="false")
+    button.g-panel-close.btn.btn-xs.btn-default(type="button", title="Close panel", aria-label="Close panel")
+      i.icon-cancel
+  .g-nifti-layers-cursor(aria-live="polite")
+  .g-nifti-layers-canvas(title="Shift+drag: window/level. Right drag: pan. Arrows: move cursor. PageUp/PageDown: slices.")
+    canvas(tabindex="0", aria-label="Volume viewer")

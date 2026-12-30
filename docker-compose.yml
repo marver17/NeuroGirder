@@ -1,0 +1,284 @@
+# Stack di SOLO SVILUPPO: credenziali di default e Girder (8080) aperto sulla rete. Per un server usare deploy/.
+# Log dei container ruotati (10 MB x 3): senza limite il json-file cresce senza fine
+# (i plugin_tests creano e cancellano un DB per test: il log di mongod era arrivato a ~10 GB)
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # MongoDB per Girder
+  mongodb:
+    image: mongo:7.0
+    # niente query lente nel log (#91): il filtro su girder.token e' il token di sessione in chiaro
+    command: ["--slowOpSampleRate", "0"]
+    container_name: girder-dev-mongodb
+    networks:
+      - girder-dev-net
+    volumes:
+      - mongodb_data:/data/db
+    environment:
+      - MONGO_INITDB_DATABASE=girder
+    # Con il default di 1024 file aperti mongod va in WT_PANIC ("Too many open
+    # files") sotto il carico dei plugin_tests, che creano e cancellano molti DB.
+    ulimits:
+      nofile:
+        soft: 64000
+        hard: 64000
+    logging: *logging
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27017:27017" # pubblicata solo su localhost
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Redis per caching e sessioni
+  redis:
+    image: redis:7-alpine
+    container_name: girder-dev-redis
+    networks:
+      - girder-dev-net
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379" # pubblicata solo su localhost
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: girder-dev-rabbitmq
+    networks:
+      - girder-dev-net
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5672:5672" # pubblicata solo su localhost
+      - "127.0.0.1:15672:15672" # Management UI: solo localhost
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER:-girder}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASS:-girder}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # Girder Development
+  girder:
+    logging: *logging
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_TEST_DEPS: "true"   # pytest-girder per i plugin_tests (solo dev)
+    image: girder-dev:latest
+    container_name: girder-dev
+    networks:
+      - girder-dev-net
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      - GIRDER_MONGO_URI=mongodb://mongodb:27017/girder
+      - GIRDER_REDIS_URL=redis://redis:6379
+      - GIRDER_NOTIFICATION_REDIS_URL=redis://redis:6379
+      - BROKER_URL=amqp://${RABBITMQ_USER:-girder}:${RABBITMQ_PASS:-girder}@rabbitmq:5672//
+      - CELERY_BROKER_URL=amqp://${RABBITMQ_USER:-girder}:${RABBITMQ_PASS:-girder}@rabbitmq:5672//
+      - CELERY_RESULT_BACKEND=mongodb://mongodb:27017/girder
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - .:/workspace
+      - girder_data:/home/girder/.local
+      # assetstore condiviso: deleteFolderTask (coda local) gira nel worker
+      - girder_assetstore:/data/assetstore
+      - girder_node_modules:/girder/girder/web/node_modules
+    ports:
+      - "8080:8080" # aperta sulla rete (solo sviluppo)
+    stdin_open: true
+    tty: true
+    user: girder
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v1/system/version"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # Worker Celery di Girder – code 'celery' (job generici) e 'local' (operazioni
+  # interne di Girder 5 su DB/assetstore: cancellazione/copia cartelle, import).
+  # Stessa immagine e stessi volumi di 'girder': i task 'local' hanno bisogno del
+  # DB e dell'assetstore. Non va mai spostato su un nodo remoto.
+  girder-worker:
+    logging: *logging
+    image: girder-dev:latest
+    container_name: girder-dev-worker
+    networks:
+      - girder-dev-net
+    depends_on:
+      girder:
+        condition: service_started
+    environment:
+      - GIRDER_MONGO_URI=mongodb://mongodb:27017/girder
+      - GIRDER_REDIS_URL=redis://redis:6379
+      - GIRDER_NOTIFICATION_REDIS_URL=redis://redis:6379
+      - CELERY_BROKER_URL=amqp://${RABBITMQ_USER:-girder}:${RABBITMQ_PASS:-girder}@rabbitmq:5672//
+      - CELERY_RESULT_BACKEND=mongodb://mongodb:27017/girder
+      - PYTHONUNBUFFERED=1
+      # URL di Girder raggiungibile dai worker (diventa GIRDER_WORKER_API_URL)
+      - GIRDER_API_URL=${GIRDER_API_URL:-http://girder:8080/api/v1}
+      # --pool=solo: il thread principale resta occupato dal task, quindi niente heartbeat AMQP
+      - CELERY_BROKER_HEARTBEAT=0
+      - CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS=true
+    volumes:
+      - .:/workspace
+      - girder_data:/home/girder/.local
+      # assetstore condiviso: deleteFolderTask (coda local) gira nel worker
+      - girder_assetstore:/data/assetstore
+    entrypoint: ["/sbin/tini", "--"]
+    # Code 'celery' e 'local' (vedi sopra); 'local' va servita solo qui, sul nodo Girder.
+    command: ["celery", "-A", "girder_worker.app", "worker", "-l", "info", "--pool=solo",
+              "--queues=celery,local", "--heartbeat-interval=0"]
+    user: girder
+    restart: unless-stopped
+
+  # DIADEMA – worker MRIQC (F1.g): Girder gli consegna i job con POST http://diadema-pull-worker:8000/jobs.
+  # MRIQC stabile (hive-worker/mriqc.Dockerfile); registrare l'URL nella pagina admin BIDS Hive e copiare il secret in DIADEMA_WORKER_SECRET.
+  diadema-pull-worker:
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    build:
+      context: .
+      dockerfile: hive-worker/mriqc.Dockerfile
+    container_name: girder-diadema-pull-worker
+    networks:
+      - girder-dev-net
+    depends_on:
+      - girder
+    environment:
+      - PYTHONUNBUFFERED=1
+      - GIRDER_API_URL=http://girder:8080/api/v1
+      # secret mostrato dalla pagina admin BIDS Hive quando si registra il worker
+      # (URL in rete Docker: http://diadema-pull-worker:8000)
+      - WORKER_SECRET=${DIADEMA_WORKER_SECRET:-}
+      - WORKER_PORT=8000
+    volumes:
+      - ./hive-worker:/opt/hive-worker
+    # Dev: esegue il sorgente montato (WORKDIR, live-edit), senza reinstallare: l'utente non e' root.
+    command: ["python", "-m", "hive_worker"]
+    # on-failure limitato: senza DIADEMA_WORKER_SECRET il worker esce con 2, niente riavvii infiniti
+    restart: on-failure:5
+
+  # BIDS Hive – worker di validazione (I4): bids-validator sull'intero dataset (staging di bids_import).
+  # Registrarlo nella pagina admin con URL http://bids-validator-worker:8000 e tool bids-validator,
+  # copiare il secret in BIDS_VALIDATOR_WORKER_SECRET, poi Test e Approve del manifest.
+  bids-validator-worker:
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    build:
+      context: .
+      dockerfile: bids-validator-worker/Dockerfile
+    container_name: girder-bids-validator-worker
+    networks:
+      - girder-dev-net
+    depends_on:
+      - girder
+    environment:
+      - GIRDER_API_URL=http://girder:8080/api/v1
+      - WORKER_SECRET=${BIDS_VALIDATOR_WORKER_SECRET:-}
+      # Dev: il sorgente montato ha la precedenza sulla copia installata nell'immagine (live-edit)
+      - PYTHONPATH=/opt/hive-worker
+    volumes:
+      - ./hive-worker:/opt/hive-worker:ro
+    restart: on-failure:5
+
+  # BIDS Hive – worker FreeSurfer push (recon-all dal manifest). Nel profilo "freesurfer" (immagine di decine di
+  # GB e licenza necessaria): docker compose --profile freesurfer up -d --build freesurfer-hive-worker
+  # Licenza in freesurfer-worker/license.txt (o FS_LICENSE_FILE), leggibile dall'utente del container.
+  # Registrarlo nella pagina admin con URL http://freesurfer-hive-worker:8000 e tool freesurfer, copiare il
+  # secret in FREESURFER_WORKER_SECRET, poi Test e Approve: senza Approve freesurfer non si lancia.
+  freesurfer-hive-worker:
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    profiles: [freesurfer]
+    build:
+      context: .
+      dockerfile: freesurfer-worker/Dockerfile.push
+    container_name: girder-freesurfer-hive-worker
+    networks:
+      - girder-dev-net
+    depends_on:
+      - girder
+    environment:
+      - GIRDER_API_URL=http://girder:8080/api/v1
+      - WORKER_SECRET=${FREESURFER_WORKER_SECRET:-}
+      # giorni per cui si tengono le cartelle dei soggetti (keep_subject_dir)
+      - FREESURFER_KEEP_DAYS=${FREESURFER_KEEP_DAYS:-2}
+    volumes:
+      - ${FS_LICENSE_FILE:-./freesurfer-worker/license.txt}:/license/license.txt:ro
+      - freesurfer_hive_subjects:/data/subjects
+    restart: on-failure:5
+
+  # BIDS Hive – worker LST-AI push (lst dal manifest). Nel profilo "lstai" (immagine di diversi GB):
+  # docker compose --profile lstai up -d --build lstai-hive-worker
+  # Registrarlo nella pagina admin con URL http://lstai-hive-worker:8000 e tool lstai, copiare il secret in
+  # LSTAI_WORKER_SECRET, poi Test e Approve.
+  lstai-hive-worker:
+    stop_grace_period: 60s  # SIGTERM: il worker ferma il tool, restituisce il job e pulisce /tmp
+    logging: *logging
+    profiles: [lstai]
+    build:
+      context: .
+      dockerfile: lst-worker/Dockerfile.push
+    container_name: girder-lstai-hive-worker
+    networks:
+      - girder-dev-net
+    depends_on:
+      - girder
+    environment:
+      - GIRDER_API_URL=http://girder:8080/api/v1
+      - WORKER_SECRET=${LSTAI_WORKER_SECRET:-}
+    shm_size: 2gb # nnU-Net usa la memoria condivisa fra processi
+    restart: on-failure:5
+    # GPU NVIDIA: decommentare e lanciare con Device = 0.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+networks:
+  girder-dev-net:
+    driver: bridge
+    name: girder-dev-network
+
+volumes:
+  mongodb_data:
+    name: girder-dev-mongodb
+  rabbitmq_data:
+    name: girder-dev-rabbitmq
+  girder_data:
+    name: girder-dev-data
+  girder_assetstore:
+    name: girder-dev-assetstore
+  girder_node_modules:
+    name: girder-dev-node-modules
+  freesurfer_hive_subjects:
+    name: girder-freesurfer-hive-subjects
