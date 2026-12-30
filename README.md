@@ -9,6 +9,8 @@ platform for the management and analysis of scientific data. The pipeline plugin
 within DIADEMA, an Italian project on artificial intelligence for the diagnosis of dementia, which is one configuration
 of this suite.
 
+**Guide** (installation, administration, web and Python use): https://marver17.github.io/NeuroGirder/
+
 ## Plugins
 
 | Plugin | Directory | Version | Description |
@@ -30,7 +32,7 @@ BIDS Hive runs each tool on a `hive_worker` container (`hive-worker/`, **1.0.0b2
 jobs are delivered over HTTP(S) (push), or claimed by the worker (pull), without a message broker: no tool runs
 on Celery. Each tool is described by a manifest
 (`hive-worker/hive_worker/manifests/`) that an administrator approves. See
-[`docs/aggiungere-un-worker.md`](docs/aggiungere-un-worker.md).
+[`docs/adding-a-worker.md`](docs/adding-a-worker.md).
 
 | Tool | Image | Base image |
 |------|-------|------------|
